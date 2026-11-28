@@ -302,6 +302,20 @@ export class KnotScene {
     return this.knotParticles ? this.knotParticles.count : 0;
   }
 
+  captureDataURL() {
+    if (!this.renderer || !this.scene || !this.camera) return null;
+    if (this.composer) {
+      try {
+        this.composer.render();
+      } catch {
+        this.renderer.render(this.scene, this.camera);
+      }
+    } else {
+      this.renderer.render(this.scene, this.camera);
+    }
+    return this.renderer.domElement.toDataURL('image/png');
+  }
+
   resize() {
     if (!this.container || !this.renderer || !this.camera) return;
 

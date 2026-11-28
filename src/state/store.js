@@ -2,11 +2,31 @@ const isTouch =
   typeof window !== 'undefined' &&
   (window.matchMedia('(pointer: coarse)').matches || navigator.maxTouchPoints > 0);
 
+function getInitialUrlParams() {
+  if (typeof window === 'undefined') {
+    return { mode: 'NEWCOMER', hasDeepLink: false, chapter: null, node: null };
+  }
+  const params = new URLSearchParams(window.location.search);
+  const rawMode = (params.get('mode') || '').toLowerCase();
+  const mode = rawMode === 'lore' ? 'LORE' : 'NEWCOMER';
+  const rawChapter = params.get('chapter');
+  const parsedChapter = rawChapter !== null ? Number.parseInt(rawChapter, 10) : NaN;
+  const chapter = Number.isFinite(parsedChapter) && parsedChapter >= 0 && parsedChapter <= 4 ? parsedChapter : null;
+  const node = params.get('node') || null;
+  const hasDeepLink = rawMode === 'lore' || rawMode === 'newcomer' || chapter !== null || node !== null;
+  return { mode, hasDeepLink, chapter, node };
+}
+
+const initialUrl = getInitialUrlParams();
+
 const initialState = {
+  experienceMode: initialUrl.mode, // 'NEWCOMER' | 'LORE'
+  introVisible: !initialUrl.hasDeepLink,
+  toastMessage: null,
   worldFilter: 'ALL', // 'ALL' | 'ADAM' | 'EVA' | 'ORIGIN' | 'LOOPHOLE'
-  selectedNodeId: null,
+  selectedNodeId: initialUrl.node,
   hoveredNodeId: null,
-  activeChapterIndex: null, // null or 0..4
+  activeChapterIndex: initialUrl.node ? null : initialUrl.chapter, // null or 0..4
   timelineOpen: false,
   selectedYear: 'ALL',
   activeEventId: null,
@@ -22,6 +42,28 @@ const initialState = {
 
 let state = { ...initialState };
 const listeners = new Set();
+let toastTimer = null;
+
+function syncUrlParams() {
+  if (typeof window === 'undefined' || !window.history?.replaceState) return;
+  try {
+    const url = new URL(window.location.href);
+    url.searchParams.set('mode', state.experienceMode === 'LORE' ? 'lore' : 'newcomer');
+    if (state.activeChapterIndex !== null) {
+      url.searchParams.set('chapter', String(state.activeChapterIndex));
+    } else {
+      url.searchParams.delete('chapter');
+    }
+    if (state.selectedNodeId) {
+      url.searchParams.set('node', state.selectedNodeId);
+    } else {
+      url.searchParams.delete('node');
+    }
+    window.history.replaceState(null, '', url.toString());
+  } catch {
+    // Ignore history restrictions in sandboxed origins
+  }
+}
 
 export const store = {
   getState() {
@@ -41,6 +83,50 @@ export const store = {
     return () => listeners.delete(fn);
   },
 
+  setExperienceMode(mode) {
+    const next = mode === 'LORE' ? 'LORE' : 'NEWCOMER';
+    if (state.experienceMode === next) return;
+    this.setState({ experienceMode: next });
+    syncUrlParams();
+    this.showToast(
+      next === 'LORE'
+        ? 'FULL LORE UNLOCKED · CANON NAMES & DATES'
+        : 'NO-SPOILER MODE · MYSTERY NARRATIVE'
+    );
+  },
+
+  startExperience(mode, { openTour = true } = {}) {
+    const nextMode = mode === 'LORE' ? 'LORE' : 'NEWCOMER';
+    this.setState({
+      experienceMode: nextMode,
+      introVisible: false,
+      activeChapterIndex: openTour ? 0 : null,
+      selectedNodeId: null,
+      timelineOpen: false
+    });
+    syncUrlParams();
+  },
+
+  dismissIntro() {
+    if (!state.introVisible) return;
+    this.setState({ introVisible: false });
+    syncUrlParams();
+  },
+
+  showToast(message) {
+    if (toastTimer) {
+      clearTimeout(toastTimer);
+      toastTimer = null;
+    }
+    this.setState({ toastMessage: message });
+    if (message) {
+      toastTimer = setTimeout(() => {
+        toastTimer = null;
+        this.setState({ toastMessage: null });
+      }, 2600);
+    }
+  },
+
   setWorldFilter(filter) {
     this.setState({ worldFilter: filter });
   },
@@ -48,12 +134,14 @@ export const store = {
   selectNode(id) {
     this.setState({
       selectedNodeId: id,
+      introVisible: false,
       timelineOpen: false,
       activeEventId: null,
       pulseRequest: id
         ? { nodeId: id, seq: state.pulseRequest.seq + 1 }
         : state.pulseRequest
     });
+    syncUrlParams();
   },
 
   setHoveredNode(id) {
@@ -64,15 +152,18 @@ export const store = {
   selectChapter(index) {
     this.setState({
       activeChapterIndex: index,
+      introVisible: false,
       timelineOpen: false,
       activeEventId: null
     });
+    syncUrlParams();
   },
 
   toggleTimeline() {
     const nextOpen = !state.timelineOpen;
     this.setState({
       timelineOpen: nextOpen,
+      introVisible: false,
       selectedNodeId: nextOpen ? null : state.selectedNodeId,
       activeChapterIndex: nextOpen ? null : state.activeChapterIndex
     });
@@ -106,6 +197,7 @@ export const store = {
       timelineOpen: false,
       activeEventId: null
     });
+    syncUrlParams();
   },
 
   toggleMotif() {
@@ -122,7 +214,9 @@ export const store = {
     }
     this.setState({
       dissolveState: 'DISSOLVING',
+      introVisible: false,
       activeChapterIndex: null,
+      selectedNodeId: null,
       timelineOpen: false,
       activeEventId: null,
       motifOverlay: true

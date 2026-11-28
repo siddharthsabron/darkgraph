@@ -53,7 +53,8 @@ function initApp() {
   const hud = new EditorialHUD({
     labelRoot,
     uiRoot,
-    store
+    store,
+    getSceneEngine: () => sceneEngine
   });
 
   // 4. Lazy Web Audio Procedural Soundscape
@@ -218,6 +219,24 @@ function initApp() {
   }
 
   rafId = requestAnimationFrame(frame);
+
+  // If deep-linked via URL (?chapter= or ?node=), trigger initial camera flight
+  if (initialState.selectedNodeId && NODE_MAP[initialState.selectedNodeId]) {
+    const node = NODE_MAP[initialState.selectedNodeId];
+    causalGraph.selectNode(node.id);
+    const { camPos, target } = computeNodeCamera(node, initialState.dissolveProgress);
+    sceneEngine.flyTo(camPos, target, 1.25);
+  } else if (
+    initialState.activeChapterIndex !== null &&
+    CHAPTERS[initialState.activeChapterIndex]
+  ) {
+    const ch = CHAPTERS[initialState.activeChapterIndex];
+    causalGraph.highlightChapterNodes(ch.focusNodes || []);
+    sceneEngine.flyTo(ch.camera.position, ch.camera.target, 1.35);
+    if (ch.primaryNodeId) {
+      causalGraph.selectNode(ch.primaryNodeId);
+    }
+  }
 
   // Cleanup on unload
   window.addEventListener('beforeunload', () => {

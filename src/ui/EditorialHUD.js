@@ -8,6 +8,7 @@ import {
   MOTIF_PAIRS,
   EPILOGUE_DATA
 } from '../data/canonicalData.js';
+import { shareExperience, downloadPoster } from './ShareCard.js';
 
 const WORLD_ORDER = ['ALL', 'ADAM', 'EVA', 'ORIGIN', 'LOOPHOLE'];
 
@@ -80,35 +81,58 @@ function createSvgIcon(kind) {
   } else if (kind === 'timeline') {
     addPath('M12 6v6l4 2');
     addPath('M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20z');
+  } else if (kind === 'share') {
+    addPath('M4 12v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8');
+    addPath('M16 6l-4-4-4 4');
+    addPath('M12 2v13');
   }
 
   return svg;
 }
 
 /**
- * Museum-grade dark editorial HUD and projected 3D node label overlay.
+ * Museum-grade dark editorial HUD with dual Newcomer/Full-Lore experience,
+ * mobile-first Story Next->Next navigation, and share/poster controls.
  */
 export class EditorialHUD {
   /**
-   * @param {{ labelRoot: HTMLElement, uiRoot: HTMLElement, store: object }} options
+   * @param {{ labelRoot: HTMLElement, uiRoot: HTMLElement, store: object, getSceneEngine?: () => object }} options
    */
-  constructor({ labelRoot, uiRoot, store }) {
+  constructor({ labelRoot, uiRoot, store, getSceneEngine = null }) {
     this.labelRoot = labelRoot;
     this.uiRoot = uiRoot;
     this.store = store;
+    this.getSceneEngine = getSceneEngine;
 
     this.disposed = false;
     this.mobileSheetCollapsed = false;
     this.pinMap = new Map();
 
     this._lastDrawerKey = '';
-    this._lastDissolveState = null;
+    this._lastModeForFilters = null;
+    this._lastModeForEpilogue = null;
+    this._lastAudioState = null;
+    this._swipeStart = null;
 
     this._buildUI();
+    this._bindKeyboardAndSwipe();
     this._unsubscribe = this.store.subscribe((state, prev) => {
       this._renderState(state, prev);
     });
     this._renderState(this.store.getState(), null);
+  }
+
+  _isNewcomer(state = this.store.getState()) {
+    return state.experienceMode === 'NEWCOMER';
+  }
+
+  _getNodeLabel(id, state = this.store.getState()) {
+    const node = NODE_MAP[id];
+    if (!node) return id;
+    if (this._isNewcomer(state) && node.newcomer) {
+      return node.newcomer.shortName || node.newcomer.name;
+    }
+    return SHORT_CRUMB_LABELS[id] || node.name;
   }
 
   _buildUI() {
@@ -117,12 +141,13 @@ export class EditorialHUD {
 
     this.rootEl = createEl('div', 'hud-root');
 
-    // 1. Top-Left: Brand, World Filter Pills, Motif Toggle + Badge
+    // 1. Top-Left: Brand, World Filter Pills, Mode & Motif Toggles
     const topLeft = createEl('div', 'hud-top-left');
 
     const brand = createEl('div', 'hud-brand');
     brand.appendChild(createEl('h1', 'hud-brand__title', 'DER KNOTEN'));
-    brand.appendChild(createEl('span', 'hud-brand__date', '// 08.11.1971'));
+    this.brandDateEl = createEl('span', 'hud-brand__date', '// 3 WORLDS');
+    brand.appendChild(this.brandDateEl);
     topLeft.appendChild(brand);
 
     const filters = createEl('div', 'world-filters');
@@ -136,61 +161,78 @@ export class EditorialHUD {
       btn.type = 'button';
       btn.dataset.world = worldKey;
       btn.appendChild(createEl('span', 'pill-btn__swatch'));
-      btn.appendChild(createEl('span', null, meta.label));
+      const labelSpan = createEl('span', 'pill-btn__label', meta.label);
+      btn.appendChild(labelSpan);
       btn.addEventListener('click', () => {
         this.store.setWorldFilter(worldKey);
       });
       filters.appendChild(btn);
-      this.filterButtons.set(worldKey, btn);
+      this.filterButtons.set(worldKey, { btn, labelSpan });
     }
     topLeft.appendChild(filters);
 
     const motifRow = createEl('div', 'motif-row');
+    const toggleCluster = createEl('div', 'motif-toggle-cluster');
+
+    this.modeToggleBtn = createEl('button', 'mode-pill-btn');
+    this.modeToggleBtn.type = 'button';
+    this.modeToggleBtn.title = 'Switch between No-Spoiler Story and Full Lore';
+    this.modeDotEl = createEl('span', 'mode-pill-btn__dot');
+    this.modeTextEl = createEl('span', null, 'NO SPOILERS');
+    this.modeToggleBtn.appendChild(this.modeDotEl);
+    this.modeToggleBtn.appendChild(this.modeTextEl);
+    this.modeToggleBtn.addEventListener('click', () => {
+      const next = this._isNewcomer() ? 'LORE' : 'NEWCOMER';
+      this.store.setExperienceMode(next);
+    });
+    toggleCluster.appendChild(this.modeToggleBtn);
+
     this.motifBtn = createEl('button', 'motif-btn');
     this.motifBtn.type = 'button';
     this.motifBtn.appendChild(createEl('span', 'motif-btn__pulse'));
-    this.motifBtn.appendChild(
-      createEl('span', null, 'SONJA ↔ JONAS · MAREK ↔ MARTHA')
-    );
+    this.motifLabelEl = createEl('span', null, 'SONJA ↔ JONAS · MAREK ↔ MARTHA');
+    this.motifBtn.appendChild(this.motifLabelEl);
     this.motifBtn.addEventListener('click', () => {
       this.store.toggleMotif();
     });
-    motifRow.appendChild(this.motifBtn);
+    toggleCluster.appendChild(this.motifBtn);
+
+    motifRow.appendChild(toggleCluster);
 
     this.motifBadge = createEl('div', 'motif-badge glass-panel');
-    for (const pair of MOTIF_PAIRS) {
-      const row = createEl('div', 'motif-badge__pair');
-      row.appendChild(createEl('span', 'motif-badge__origin', pair.left));
-      row.appendChild(createEl('span', 'motif-badge__arrow', '↔'));
-      const rightClass =
-        pair.rightNodeId === 'jonas' ? 'motif-badge__adam' : 'motif-badge__eva';
-      row.appendChild(createEl('span', rightClass, pair.right));
-      this.motifBadge.appendChild(row);
-    }
-    this.motifBadge.appendChild(
-      createEl(
-        'p',
-        'motif-badge__caption',
-        'Two angels born from the fracture carry rearranged echoes of the family on the 1971 bridge.'
-      )
-    );
+    this._renderMotifBadgeContent();
     motifRow.appendChild(this.motifBadge);
     topLeft.appendChild(motifRow);
 
     this.rootEl.appendChild(topLeft);
 
-    // 2. Top-Right: Timelines/Events, Audio Toggle & Reset View
+    // 2. Top-Right: Share, Timelines, Audio Toggle & Reset View
     const topRight = createEl('div', 'hud-top-right');
+
+    this.shareBtn = createEl('button', 'icon-pill-btn');
+    this.shareBtn.type = 'button';
+    this.shareBtn.setAttribute('aria-label', 'Share experience link');
+    this.shareBtn.title = 'Share Link';
+    const shareIconWrap = createEl('span');
+    shareIconWrap.style.display = 'inline-flex';
+    shareIconWrap.appendChild(createSvgIcon('share'));
+    this.shareBtn.appendChild(shareIconWrap);
+    this.shareBtn.appendChild(createEl('span', 'icon-pill-btn__text--hide-sm', 'SHARE'));
+    this.shareBtn.addEventListener('click', () => {
+      shareExperience(this.store);
+    });
+    topRight.appendChild(this.shareBtn);
 
     this.timelineBtn = createEl('button', 'icon-pill-btn');
     this.timelineBtn.type = 'button';
     this.timelineBtn.setAttribute('aria-pressed', 'false');
+    this.timelineBtn.setAttribute('aria-label', 'Timelines, Worlds and Years Index');
     this.timelineBtn.title = 'Timelines, Worlds & Years Index';
     const tlIconWrap = createEl('span');
     tlIconWrap.style.display = 'inline-flex';
     tlIconWrap.appendChild(createSvgIcon('timeline'));
     this.timelineBtn.appendChild(tlIconWrap);
-    this.timelineBtn.appendChild(createEl('span', null, 'TIMELINES'));
+    this.timelineBtn.appendChild(createEl('span', 'icon-pill-btn__text--hide-sm', 'TIMELINES'));
     this.timelineBtn.addEventListener('click', () => {
       this.mobileSheetCollapsed = false;
       this.drawer.classList.remove('is-collapsed-sheet');
@@ -214,6 +256,7 @@ export class EditorialHUD {
 
     this.resetBtn = createEl('button', 'icon-pill-btn');
     this.resetBtn.type = 'button';
+    this.resetBtn.setAttribute('aria-label', 'Reset Camera View');
     this.resetBtn.title = 'Reset Camera View';
     const resetIconWrap = createEl('span');
     resetIconWrap.style.display = 'inline-flex';
@@ -229,7 +272,7 @@ export class EditorialHUD {
 
     this.rootEl.appendChild(topRight);
 
-    // 3. Right Editorial Drawer (Hidden by default; collapsible bottom sheet on mobile)
+    // 3. Right Editorial Drawer (Desktop) / Story Card Bottom Sheet (Mobile)
     this.drawer = createEl('aside', 'hud-drawer glass-panel');
     this.drawer.setAttribute('aria-label', 'Editorial detail drawer');
 
@@ -237,10 +280,8 @@ export class EditorialHUD {
     mobileBar.appendChild(createEl('span', 'hud-drawer__grabber'));
     mobileBar.addEventListener('click', () => {
       this.mobileSheetCollapsed = !this.mobileSheetCollapsed;
-      this.drawer.classList.toggle(
-        'is-collapsed-sheet',
-        this.mobileSheetCollapsed
-      );
+      this.drawer.classList.toggle('is-collapsed-sheet', this.mobileSheetCollapsed);
+      this._syncDrawerOpenClass();
     });
     this.drawer.appendChild(mobileBar);
 
@@ -260,8 +301,25 @@ export class EditorialHUD {
     drawerHeader.appendChild(closeBtn);
     this.drawer.appendChild(drawerHeader);
 
+    this.drawerProgressWrap = createEl('div', 'story-progress-bar');
+    this.storySegments = CHAPTERS.map((ch, idx) => {
+      const seg = createEl('button', 'story-progress-seg');
+      seg.type = 'button';
+      seg.setAttribute('aria-label', `Chapter ${ch.step}`);
+      seg.addEventListener('click', () => {
+        this._activateChapter(idx);
+      });
+      this.drawerProgressWrap.appendChild(seg);
+      return seg;
+    });
+    this.drawer.appendChild(this.drawerProgressWrap);
+
     this.drawerBody = createEl('div', 'hud-drawer__body');
     this.drawer.appendChild(this.drawerBody);
+
+    this.drawerFooter = createEl('div', 'drawer-story-footer');
+    this.drawer.appendChild(this.drawerFooter);
+
     this.rootEl.appendChild(this.drawer);
 
     // 4. Bottom-Left: 5-Step Guided Tour Stepper
@@ -284,22 +342,11 @@ export class EditorialHUD {
     const navGroup = createEl('div', 'hud-tour__nav');
     this.prevChapterBtn = createEl('button', 'tour-nav-btn', 'PREV');
     this.prevChapterBtn.type = 'button';
-    this.prevChapterBtn.addEventListener('click', () => {
-      const cur = this.store.getState().activeChapterIndex;
-      const next =
-        cur === null
-          ? CHAPTERS.length - 1
-          : (cur - 1 + CHAPTERS.length) % CHAPTERS.length;
-      this._activateChapter(next);
-    });
+    this.prevChapterBtn.addEventListener('click', () => this._stepChapter(-1));
 
     this.nextChapterBtn = createEl('button', 'tour-nav-btn', 'NEXT');
     this.nextChapterBtn.type = 'button';
-    this.nextChapterBtn.addEventListener('click', () => {
-      const cur = this.store.getState().activeChapterIndex;
-      const next = cur === null ? 0 : (cur + 1) % CHAPTERS.length;
-      this._activateChapter(next);
-    });
+    this.nextChapterBtn.addEventListener('click', () => this._stepChapter(1));
 
     navGroup.appendChild(this.prevChapterBtn);
     navGroup.appendChild(this.nextChapterBtn);
@@ -307,12 +354,8 @@ export class EditorialHUD {
     this.tourEl.appendChild(tourTop);
 
     const tourCaption = createEl('div', 'hud-tour__caption');
-    this.tourTitleEl = createEl(
-      'span',
-      'hud-tour__title',
-      'Guided Narrative Tour'
-    );
-    this.tourTagEl = createEl('span', 'hud-tour__tag', '5 CHAPTERS');
+    this.tourTitleEl = createEl('span', 'hud-tour__title', '60-Second Guided Story');
+    this.tourTagEl = createEl('span', 'hud-tour__tag', '5 STEPS');
     tourCaption.appendChild(this.tourTitleEl);
     tourCaption.appendChild(this.tourTagEl);
     this.tourEl.appendChild(tourCaption);
@@ -324,11 +367,7 @@ export class EditorialHUD {
     this.heroBtn = createEl('button', 'hero-btn');
     this.heroBtn.type = 'button';
     this.heroProgressEl = createEl('span', 'hero-btn__progress');
-    this.heroLabelEl = createEl(
-      'span',
-      'hero-btn__label',
-      '[ INTERVENE: 08.11.1971 ]'
-    );
+    this.heroLabelEl = createEl('span', 'hero-btn__label', '[ BREAK THE KNOT ]');
     this.heroBtn.appendChild(this.heroProgressEl);
     this.heroBtn.appendChild(this.heroLabelEl);
     this.heroBtn.addEventListener('click', () => {
@@ -345,28 +384,133 @@ export class EditorialHUD {
     // 6. Collapsed Origin World Epilogue Overlay
     this.epilogueEl = createEl('section', 'hud-epilogue glass-panel');
     this.epilogueEl.setAttribute('aria-label', 'Restored Origin World Epilogue');
-    this.epilogueEl.appendChild(
-      createEl('div', 'hud-epilogue__status', EPILOGUE_DATA.countText)
+    this._renderEpilogueContent(this.store.getState());
+    this.rootEl.appendChild(this.epilogueEl);
+
+    // 7. Viral Opening Hook Overlay
+    this.introEl = createEl('section', 'hud-intro');
+    this.introEl.setAttribute('aria-label', 'Welcome to DER KNOTEN');
+    const introCard = createEl('div', 'hud-intro__card glass-panel');
+
+    introCard.appendChild(
+      createEl(
+        'div',
+        'hud-intro__eyebrow',
+        'INTERACTIVE 3D EXPERIENCE · 161,000 GPU PARTICLES'
+      )
     );
-    this.epilogueEl.appendChild(
-      createEl('p', 'hud-epilogue__quote', EPILOGUE_DATA.quote)
+    introCard.appendChild(
+      createEl(
+        'h2',
+        'hud-intro__headline',
+        'What if two entire universes existed because of one rainy night?'
+      )
     );
-    this.epilogueEl.appendChild(
+    introCard.appendChild(
       createEl(
         'p',
-        'hud-epilogue__note',
-        `${EPILOGUE_DATA.attribution} — ${EPILOGUE_DATA.note}`
+        'hud-intro__subcopy',
+        'Explore the 33-year time-loop architecture of Netflix’s DARK — crafted for both first-time visitors and dedicated fans.'
       )
+    );
+
+    const introActions = createEl('div', 'hud-intro__actions');
+
+    const newcomerBtn = createEl('button', 'intro-cta intro-cta--primary');
+    newcomerBtn.type = 'button';
+    newcomerBtn.appendChild(
+      createEl('span', 'intro-cta__title', 'START 60-SEC STORY · NO SPOILERS')
+    );
+    newcomerBtn.appendChild(
+      createEl('span', 'intro-cta__desc', 'Never watched DARK? Begin spoiler-free.')
+    );
+    newcomerBtn.addEventListener('click', () => {
+      this.store.startExperience('NEWCOMER', { openTour: true });
+    });
+    introActions.appendChild(newcomerBtn);
+
+    const loreBtn = createEl('button', 'intro-cta intro-cta--secondary');
+    loreBtn.type = 'button';
+    loreBtn.appendChild(
+      createEl('span', 'intro-cta__title', 'FULL LORE · I’VE WATCHED DARK')
+    );
+    loreBtn.appendChild(
+      createEl('span', 'intro-cta__desc', 'Unlock all canon names, 08.11.1971 & paradoxes.')
+    );
+    loreBtn.addEventListener('click', () => {
+      this.store.startExperience('LORE', { openTour: true });
+    });
+    introActions.appendChild(loreBtn);
+
+    introCard.appendChild(introActions);
+
+    const skipBtn = createEl('button', 'intro-skip-btn', 'Skip intro · Explore 3D freely');
+    skipBtn.type = 'button';
+    skipBtn.addEventListener('click', () => {
+      this.store.dismissIntro();
+    });
+    introCard.appendChild(skipBtn);
+
+    this.introEl.appendChild(introCard);
+    this.rootEl.appendChild(this.introEl);
+
+    // 8. Toast notification pill
+    this.toastEl = createEl('div', 'hud-toast');
+    this.toastEl.setAttribute('role', 'status');
+    this.toastEl.setAttribute('aria-live', 'polite');
+    this.rootEl.appendChild(this.toastEl);
+
+    this.uiRoot.appendChild(this.rootEl);
+  }
+
+  _renderMotifBadgeContent(state = this.store.getState()) {
+    const isNewcomer = this._isNewcomer(state);
+    this.motifBadge.innerHTML = '';
+
+    for (const pair of MOTIF_PAIRS) {
+      const row = createEl('div', 'motif-badge__pair');
+      row.appendChild(
+        createEl('span', 'motif-badge__origin', isNewcomer ? pair.newcomerLeft : pair.left)
+      );
+      row.appendChild(createEl('span', 'motif-badge__arrow', '↔'));
+      const rightClass =
+        pair.rightNodeId === 'jonas' ? 'motif-badge__adam' : 'motif-badge__eva';
+      row.appendChild(
+        createEl('span', rightClass, isNewcomer ? pair.newcomerRight : pair.right)
+      );
+      this.motifBadge.appendChild(row);
+    }
+
+    this.motifBadge.appendChild(
+      createEl(
+        'p',
+        'motif-badge__caption',
+        isNewcomer
+          ? 'Both mirrored timelines carry resonant echoes pointing straight back to the 1971 anchor.'
+          : 'Two angels born from the fracture carry rearranged echoes of the family on the 1971 bridge.'
+      )
+    );
+  }
+
+  _renderEpilogueContent(state) {
+    const isNewcomer = this._isNewcomer(state);
+    this.epilogueEl.innerHTML = '';
+
+    const data = isNewcomer ? EPILOGUE_DATA.newcomer : EPILOGUE_DATA;
+
+    this.epilogueEl.appendChild(createEl('div', 'hud-epilogue__status', data.countText));
+    this.epilogueEl.appendChild(createEl('p', 'hud-epilogue__quote', data.quote));
+    this.epilogueEl.appendChild(
+      createEl('p', 'hud-epilogue__note', `${data.attribution} — ${data.note}`)
     );
 
     const chipRow = createEl('div', 'hud-epilogue__chips');
     this.survivorChips = new Map();
     for (const survivorId of EPILOGUE_DATA.survivorIds) {
-      const chip = createEl(
-        'button',
-        'survivor-chip',
-        SURVIVOR_CHIP_LABELS[survivorId] || NODE_MAP[survivorId]?.name || survivorId
-      );
+      const label = isNewcomer
+        ? this._getNodeLabel(survivorId, state)
+        : SURVIVOR_CHIP_LABELS[survivorId] || NODE_MAP[survivorId]?.name || survivorId;
+      const chip = createEl('button', 'survivor-chip', label);
       chip.type = 'button';
       chip.addEventListener('click', () => {
         this.mobileSheetCollapsed = false;
@@ -377,9 +521,92 @@ export class EditorialHUD {
       this.survivorChips.set(survivorId, chip);
     }
     this.epilogueEl.appendChild(chipRow);
-    this.rootEl.appendChild(this.epilogueEl);
 
-    this.uiRoot.appendChild(this.rootEl);
+    const viralRow = createEl('div', 'hud-epilogue__actions');
+
+    const shareBtn = createEl('button', 'epilogue-action-btn is-primary', 'SHARE LINK');
+    shareBtn.type = 'button';
+    shareBtn.addEventListener('click', () => {
+      shareExperience(this.store);
+    });
+    viralRow.appendChild(shareBtn);
+
+    const posterBtn = createEl('button', 'epilogue-action-btn', 'SAVE POSTER PNG');
+    posterBtn.type = 'button';
+    posterBtn.addEventListener('click', () => {
+      const sceneEngine = this.getSceneEngine ? this.getSceneEngine() : null;
+      downloadPoster(sceneEngine, this.store);
+    });
+    viralRow.appendChild(posterBtn);
+
+    if (isNewcomer) {
+      const unlockBtn = createEl('button', 'epilogue-action-btn is-unlock', 'UNLOCK FULL LORE');
+      unlockBtn.type = 'button';
+      unlockBtn.addEventListener('click', () => {
+        this.store.setExperienceMode('LORE');
+      });
+      viralRow.appendChild(unlockBtn);
+    }
+
+    this.epilogueEl.appendChild(viralRow);
+  }
+
+  _bindKeyboardAndSwipe() {
+    this._onKeyDown = (e) => {
+      const state = this.store.getState();
+      if (state.introVisible) return;
+      if (e.key === 'Escape') {
+        this.store.clearSelection();
+      } else if (state.activeChapterIndex !== null && !state.selectedNodeId && !state.timelineOpen) {
+        if (e.key === 'ArrowRight') {
+          e.preventDefault();
+          this._stepChapter(1);
+        } else if (e.key === 'ArrowLeft') {
+          e.preventDefault();
+          this._stepChapter(-1);
+        }
+      }
+    };
+    window.addEventListener('keydown', this._onKeyDown);
+
+    this._onTouchStart = (e) => {
+      if (!e.touches || e.touches.length !== 1) return;
+      this._swipeStart = {
+        x: e.touches[0].clientX,
+        y: e.touches[0].clientY
+      };
+    };
+
+    this._onTouchEnd = (e) => {
+      if (!this._swipeStart || !e.changedTouches || e.changedTouches.length !== 1) return;
+      const dx = e.changedTouches[0].clientX - this._swipeStart.x;
+      const dy = e.changedTouches[0].clientY - this._swipeStart.y;
+      this._swipeStart = null;
+
+      if (Math.abs(dx) < 56 || Math.abs(dx) < Math.abs(dy) * 1.4) return;
+      const state = this.store.getState();
+      if (state.activeChapterIndex === null || state.timelineOpen || state.selectedNodeId) return;
+
+      if (dx < 0) {
+        this._stepChapter(1);
+      } else {
+        this._stepChapter(-1);
+      }
+    };
+
+    this.drawer.addEventListener('touchstart', this._onTouchStart, { passive: true });
+    this.drawer.addEventListener('touchend', this._onTouchEnd, { passive: true });
+  }
+
+  _stepChapter(delta) {
+    const cur = this.store.getState().activeChapterIndex;
+    const next =
+      cur === null
+        ? delta > 0
+          ? 0
+          : CHAPTERS.length - 1
+        : (cur + delta + CHAPTERS.length) % CHAPTERS.length;
+    this._activateChapter(next);
   }
 
   _activateChapter(index) {
@@ -391,25 +618,46 @@ export class EditorialHUD {
     this.store.selectChapter(index);
   }
 
+  _syncDrawerOpenClass() {
+    const isOpen = this.drawer.classList.contains('is-open');
+    const isCollapsedSheet = this.drawer.classList.contains('is-collapsed-sheet');
+    this.rootEl.classList.toggle('has-drawer-open', isOpen && !isCollapsedSheet);
+  }
+
   _renderState(state) {
     if (this.disposed) return;
 
-    // Dissolution dimming state
+    const isNewcomer = this._isNewcomer(state);
+
+    // Intro / Dissolution states
+    this.rootEl.classList.toggle('has-intro', Boolean(state.introVisible));
+    this.introEl.classList.toggle('is-visible', Boolean(state.introVisible));
+
     const isDissolving =
-      state.dissolveState === 'DISSOLVING' ||
-      state.dissolveState === 'RESTORING';
+      state.dissolveState === 'DISSOLVING' || state.dissolveState === 'RESTORING';
     this.rootEl.classList.toggle('is-dissolving', isDissolving);
-    this.rootEl.classList.toggle(
-      'is-collapsed',
-      state.dissolveState === 'COLLAPSED'
-    );
+    this.rootEl.classList.toggle('is-collapsed', state.dissolveState === 'COLLAPSED');
+
+    // Brand subtitle & mode pill
+    this.brandDateEl.textContent = isNewcomer ? '// 3 WORLDS' : '// 08.11.1971';
+    this.modeToggleBtn.classList.toggle('is-lore', !isNewcomer);
+    this.modeTextEl.textContent = isNewcomer ? 'MODE: NO SPOILERS' : 'MODE: FULL LORE';
 
     // World filters
-    for (const [key, btn] of this.filterButtons.entries()) {
-      btn.classList.toggle('is-active', state.worldFilter === key);
+    if (this._lastModeForFilters !== state.experienceMode) {
+      this._lastModeForFilters = state.experienceMode;
+      this._renderMotifBadgeContent(state);
+    }
+    for (const [key, entry] of this.filterButtons.entries()) {
+      const meta = WORLDS[key];
+      entry.labelSpan.textContent = isNewcomer ? meta.newcomerLabel || meta.label : meta.label;
+      entry.btn.classList.toggle('is-active', state.worldFilter === key);
     }
 
-    // Motif toggle & anagram badge
+    // Motif toggle & badge
+    this.motifLabelEl.textContent = isNewcomer
+      ? 'ORIGIN ↔ ECHOES'
+      : 'SONJA ↔ JONAS · MAREK ↔ MARTHA';
     this.motifBtn.classList.toggle('is-active', state.motifOverlay);
     this.motifBtn.setAttribute('aria-pressed', String(state.motifOverlay));
     this.motifBadge.classList.toggle('is-visible', state.motifOverlay);
@@ -423,9 +671,7 @@ export class EditorialHUD {
     // Audio toggle
     this.audioBtn.classList.toggle('is-active', state.audioEnabled);
     this.audioBtn.setAttribute('aria-pressed', String(state.audioEnabled));
-    this.audioLabelEl.textContent = state.audioEnabled
-      ? 'AUDIO: ON'
-      : 'AUDIO: OFF';
+    this.audioLabelEl.textContent = state.audioEnabled ? 'AUDIO: ON' : 'AUDIO: OFF';
     if (this._lastAudioState !== state.audioEnabled) {
       this._lastAudioState = state.audioEnabled;
       this.audioIconWrap.innerHTML = '';
@@ -438,26 +684,26 @@ export class EditorialHUD {
     this.tourStepBtns.forEach((btn, idx) => {
       btn.classList.toggle('is-active', state.activeChapterIndex === idx);
     });
-    if (
-      state.activeChapterIndex !== null &&
-      CHAPTERS[state.activeChapterIndex]
-    ) {
+    if (state.activeChapterIndex !== null && CHAPTERS[state.activeChapterIndex]) {
       const ch = CHAPTERS[state.activeChapterIndex];
-      this.tourTitleEl.textContent = ch.title;
+      const chTitle = isNewcomer && ch.newcomer ? ch.newcomer.title : ch.title;
+      this.tourTitleEl.textContent = chTitle;
       this.tourTagEl.textContent = `STEP ${ch.step} / 05`;
     } else {
-      this.tourTitleEl.textContent = 'Guided Narrative Tour';
+      this.tourTitleEl.textContent = isNewcomer
+        ? '60-Second Guided Story'
+        : 'Guided Narrative Tour';
       this.tourTagEl.textContent = '5 CHAPTERS';
     }
 
     // Hero CTA
-    const pct = Math.round(
-      Math.max(0, Math.min(1, state.dissolveProgress || 0)) * 100
-    );
+    const pct = Math.round(Math.max(0, Math.min(1, state.dissolveProgress || 0)) * 100);
     if (state.dissolveState === 'DISSOLVING') {
       this.heroBtn.disabled = true;
       this.heroBtn.classList.remove('is-collapsed');
-      this.heroLabelEl.textContent = `INTERVENING · 08.11.1971 (${pct}%)`;
+      this.heroLabelEl.textContent = isNewcomer
+        ? `UNMAKING THE KNOT (${pct}%)`
+        : `INTERVENING · 08.11.1971 (${pct}%)`;
       this.heroProgressEl.style.width = `${pct}%`;
     } else if (state.dissolveState === 'COLLAPSED') {
       this.heroBtn.disabled = false;
@@ -472,56 +718,83 @@ export class EditorialHUD {
     } else {
       this.heroBtn.disabled = false;
       this.heroBtn.classList.remove('is-collapsed');
-      this.heroLabelEl.textContent = '[ INTERVENE: 08.11.1971 ]';
+      this.heroLabelEl.textContent = isNewcomer
+        ? '[ BREAK THE KNOT · 1971 ]'
+        : '[ INTERVENE: 08.11.1971 ]';
       this.heroProgressEl.style.width = '0%';
     }
 
     // Epilogue overlay
+    if (this._lastModeForEpilogue !== state.experienceMode) {
+      this._lastModeForEpilogue = state.experienceMode;
+      this._renderEpilogueContent(state);
+    }
     const isCollapsed = state.dissolveState === 'COLLAPSED';
     this.epilogueEl.classList.toggle('is-visible', isCollapsed);
-    for (const [id, chip] of this.survivorChips.entries()) {
-      chip.classList.toggle('is-selected', state.selectedNodeId === id);
+    if (this.survivorChips) {
+      for (const [id, chip] of this.survivorChips.entries()) {
+        chip.classList.toggle('is-selected', state.selectedNodeId === id);
+      }
     }
 
-    // Right Editorial Drawer (only open when a node or chapter is selected)
+    // Toast
+    if (state.toastMessage) {
+      this.toastEl.textContent = state.toastMessage;
+      this.toastEl.classList.add('is-visible');
+    } else {
+      this.toastEl.classList.remove('is-visible');
+    }
+
+    // Right Editorial Drawer / Mobile Story Card
     this._renderDrawer(state);
+    this._syncDrawerOpenClass();
   }
 
   _renderDrawer(state) {
     const node = state.selectedNodeId ? NODE_MAP[state.selectedNodeId] : null;
     const chapter =
-      state.activeChapterIndex !== null
-        ? CHAPTERS[state.activeChapterIndex] || null
-        : null;
+      state.activeChapterIndex !== null ? CHAPTERS[state.activeChapterIndex] || null : null;
     const isTimeline = Boolean(state.timelineOpen);
 
     const shouldOpen = Boolean(isTimeline || node || chapter);
     this.drawer.classList.toggle('is-open', shouldOpen);
+    this.drawer.classList.toggle('is-story-mode', Boolean(chapter && !node && !isTimeline));
 
     if (!shouldOpen) {
       this._lastDrawerKey = '';
+      this.drawerProgressWrap.style.display = 'none';
+      this.drawerFooter.style.display = 'none';
       return;
     }
 
     const drawerKey = isTimeline
-      ? `timeline:${state.worldFilter}:${state.selectedYear}:${state.activeEventId || ''}:${state.dissolveState}`
+      ? `timeline:${state.experienceMode}:${state.worldFilter}:${state.selectedYear}:${state.activeEventId || ''}:${state.dissolveState}`
       : node
-      ? `node:${node.id}:${state.dissolveState}`
-      : `chapter:${chapter.id}:${state.dissolveState}`;
+      ? `node:${state.experienceMode}:${node.id}:${state.dissolveState}`
+      : `chapter:${state.experienceMode}:${chapter.id}:${state.dissolveState}`;
     if (drawerKey === this._lastDrawerKey) return;
     this._lastDrawerKey = drawerKey;
 
-    // Expand mobile sheet automatically when user picks a new node, chapter, or timeline
     this.mobileSheetCollapsed = false;
     this.drawer.classList.remove('is-collapsed-sheet');
     this.drawerBody.innerHTML = '';
+    this.drawerFooter.innerHTML = '';
 
     if (isTimeline) {
+      this.drawerProgressWrap.style.display = 'none';
+      this.drawerFooter.style.display = 'none';
       this._renderTimelineDrawer(state);
     } else if (node) {
-      this._renderNodeDrawer(node);
+      this.drawerProgressWrap.style.display = 'none';
+      this.drawerFooter.style.display = 'none';
+      this._renderNodeDrawer(node, state);
     } else if (chapter) {
-      this._renderChapterDrawer(chapter);
+      this.drawerProgressWrap.style.display = 'grid';
+      this.storySegments.forEach((seg, idx) => {
+        seg.classList.toggle('is-done', idx < state.activeChapterIndex);
+        seg.classList.toggle('is-active', idx === state.activeChapterIndex);
+      });
+      this._renderChapterDrawer(chapter, state);
     }
   }
 
@@ -532,8 +805,19 @@ export class EditorialHUD {
     return '';
   }
 
-  _createWorldBadge(worldId) {
-    const label = WORLDS[worldId]?.shortLabel || worldId;
+  _getWorldLabel(worldId, isNewcomer) {
+    const w = WORLDS[worldId];
+    if (!w) return worldId;
+    return isNewcomer ? w.newcomerLabel || w.label : w.label;
+  }
+
+  _createWorldBadge(worldId, isNewcomer) {
+    const w = WORLDS[worldId];
+    const label = w
+      ? isNewcomer
+        ? w.newcomerShortLabel || w.shortLabel
+        : w.shortLabel
+      : worldId;
     const tone =
       worldId === 'ADAM'
         ? 'is-adam'
@@ -546,7 +830,10 @@ export class EditorialHUD {
   }
 
   _renderTimelineDrawer(state) {
-    this.drawerKicker.textContent = 'TIMELINES · WORLDS · YEARS';
+    const isNewcomer = this._isNewcomer(state);
+    this.drawerKicker.textContent = isNewcomer
+      ? 'TIMELINES · WORLDS · YEARS (NO SPOILERS)'
+      : 'TIMELINES · WORLDS · YEARS';
 
     const yearStrip = createEl('div', 'year-strip');
     for (const yr of TIMELINE_YEARS) {
@@ -571,7 +858,10 @@ export class EditorialHUD {
       createEl(
         'span',
         'timeline-meta-row__count',
-        `${filtered.length} EVENT${filtered.length === 1 ? '' : 'S'} · ${WORLDS[state.worldFilter]?.label || 'ALL WORLDS'}`
+        `${filtered.length} EVENT${filtered.length === 1 ? '' : 'S'} · ${this._getWorldLabel(
+          state.worldFilter,
+          isNewcomer
+        )}`
       )
     );
     if (state.worldFilter !== 'ALL' || state.selectedYear !== 'ALL') {
@@ -605,16 +895,24 @@ export class EditorialHUD {
       card.type = 'button';
 
       const topMeta = createEl('div', 'event-card__meta');
-      topMeta.appendChild(createEl('span', 'event-card__date', evt.date));
-      topMeta.appendChild(this._createWorldBadge(evt.world));
+      topMeta.appendChild(
+        createEl('span', 'event-card__date', isNewcomer ? evt.newcomerDate : evt.date)
+      );
+      topMeta.appendChild(this._createWorldBadge(evt.world, isNewcomer));
       card.appendChild(topMeta);
 
-      card.appendChild(createEl('div', 'event-card__timeline', evt.timeline));
-      card.appendChild(createEl('div', 'event-card__title', evt.title));
-      card.appendChild(createEl('p', 'event-card__summary', evt.summary));
+      card.appendChild(
+        createEl('div', 'event-card__timeline', isNewcomer ? evt.newcomerTimeline : evt.timeline)
+      );
+      card.appendChild(
+        createEl('div', 'event-card__title', isNewcomer ? evt.newcomerTitle : evt.title)
+      );
+      card.appendChild(
+        createEl('p', 'event-card__summary', isNewcomer ? evt.newcomerSummary : evt.summary)
+      );
 
       const footer = createEl('div', 'event-card__footer');
-      const nodeLabel = SHORT_CRUMB_LABELS[evt.nodeId] || NODE_MAP[evt.nodeId]?.name || evt.nodeId;
+      const nodeLabel = this._getNodeLabel(evt.nodeId, state);
       footer.appendChild(createEl('span', 'event-card__link', `ANCHOR: ${nodeLabel}`));
       footer.appendChild(createEl('span', 'event-card__pulse', 'TRACE → 1971'));
       card.appendChild(footer);
@@ -628,8 +926,11 @@ export class EditorialHUD {
     this.drawerBody.appendChild(list);
   }
 
-  _renderNodeDrawer(node) {
-    this.drawerKicker.textContent = 'CAUSAL NODE';
+  _renderNodeDrawer(node, state) {
+    const isNewcomer = this._isNewcomer(state);
+    const nc = isNewcomer && node.newcomer ? node.newcomer : null;
+
+    this.drawerKicker.textContent = isNewcomer ? 'CAUSAL NODE · NO SPOILERS' : 'CAUSAL NODE';
 
     const grid = createEl('div', 'telemetry-grid');
 
@@ -639,20 +940,21 @@ export class EditorialHUD {
       createEl(
         'span',
         `telemetry-value ${this._getWorldToneClass(node.world)}`,
-        WORLDS[node.world]?.label || node.world
+        this._getWorldLabel(node.world, isNewcomer)
       )
     );
     grid.appendChild(worldCell);
 
     const erasCell = createEl('div');
     erasCell.appendChild(createEl('span', 'telemetry-label', 'YEARS / ERAS'));
-    erasCell.appendChild(createEl('span', 'telemetry-value', node.eras));
+    erasCell.appendChild(createEl('span', 'telemetry-value', nc ? nc.eras : node.eras));
     grid.appendChild(erasCell);
 
-    if (node.timeline) {
+    const timelineTrack = nc ? nc.timeline : node.timeline;
+    if (timelineTrack) {
       const tlCell = createEl('div', 'telemetry-cell--full');
       tlCell.appendChild(createEl('span', 'telemetry-label', 'TIMELINE TRACK'));
-      tlCell.appendChild(createEl('span', 'telemetry-value', node.timeline));
+      tlCell.appendChild(createEl('span', 'telemetry-value', timelineTrack));
       grid.appendChild(tlCell);
     }
 
@@ -660,30 +962,31 @@ export class EditorialHUD {
     statusCell.appendChild(createEl('span', 'telemetry-label', 'STATUS'));
     const statusTone = node.dissolves ? 'is-gold' : '';
     statusCell.appendChild(
-      createEl('span', `telemetry-value ${statusTone}`, node.status)
+      createEl('span', `telemetry-value ${statusTone}`, nc ? nc.status : node.status)
     );
     grid.appendChild(statusCell);
 
     this.drawerBody.appendChild(grid);
 
-    this.drawerBody.appendChild(createEl('h2', 'hud-drawer__title', node.name));
+    this.drawerBody.appendChild(createEl('h2', 'hud-drawer__title', nc ? nc.name : node.name));
     this.drawerBody.appendChild(
-      createEl('p', 'hud-drawer__subtitle', node.subtitle)
+      createEl('p', 'hud-drawer__subtitle', nc ? nc.subtitle : node.subtitle)
     );
     this.drawerBody.appendChild(
-      createEl('p', 'hud-drawer__summary', node.summary)
+      createEl('p', 'hud-drawer__summary', nc ? nc.summary : node.summary)
     );
 
-    if (Array.isArray(node.keyEvents) && node.keyEvents.length > 0) {
+    const keyEvents = nc && Array.isArray(nc.keyEvents) ? nc.keyEvents : node.keyEvents;
+    if (Array.isArray(keyEvents) && keyEvents.length > 0) {
       this.drawerBody.appendChild(
         createEl('div', 'drawer-section-label', 'TIMELINE EVENTS (WORLD · YEAR)')
       );
       const keyList = createEl('div', 'key-event-list');
-      for (const ke of node.keyEvents) {
+      for (const ke of keyEvents) {
         const row = createEl('div', 'key-event-row');
         const head = createEl('div', 'key-event-row__head');
         head.appendChild(createEl('span', 'key-event-row__date', ke.date || ke.year));
-        head.appendChild(this._createWorldBadge(ke.world));
+        head.appendChild(this._createWorldBadge(ke.world, isNewcomer));
         row.appendChild(head);
         row.appendChild(createEl('div', 'key-event-row__label', ke.label));
         keyList.appendChild(row);
@@ -700,8 +1003,7 @@ export class EditorialHUD {
         if (index > 0) {
           chainWrap.appendChild(createEl('span', 'crumb-sep', '→'));
         }
-        const label =
-          SHORT_CRUMB_LABELS[crumbId] || NODE_MAP[crumbId]?.name || crumbId;
+        const label = this._getNodeLabel(crumbId, state);
         const btn = createEl(
           'button',
           `crumb-btn${crumbId === node.id ? ' is-current' : ''}`,
@@ -716,20 +1018,34 @@ export class EditorialHUD {
       this.drawerBody.appendChild(chainWrap);
     }
 
-    const pulseBtn = createEl(
-      'button',
-      'pulse-btn',
-      '[ TRACE PULSE → 1971 ]'
-    );
+    const pulseBtn = createEl('button', 'pulse-btn', '[ TRACE PULSE → 1971 ]');
     pulseBtn.type = 'button';
     pulseBtn.addEventListener('click', () => {
       this.store.emitPulse(node.id);
     });
     this.drawerBody.appendChild(pulseBtn);
+
+    if (isNewcomer) {
+      const unlockBtn = createEl(
+        'button',
+        'unlock-lore-btn',
+        'I’VE WATCHED DARK · REVEAL CANON NAMES'
+      );
+      unlockBtn.type = 'button';
+      unlockBtn.addEventListener('click', () => {
+        this.store.setExperienceMode('LORE');
+      });
+      this.drawerBody.appendChild(unlockBtn);
+    }
   }
 
-  _renderChapterDrawer(chapter) {
-    this.drawerKicker.textContent = `GUIDED TOUR · ${chapter.step} / 05`;
+  _renderChapterDrawer(chapter, state) {
+    const isNewcomer = this._isNewcomer(state);
+    const nc = isNewcomer && chapter.newcomer ? chapter.newcomer : null;
+
+    this.drawerKicker.textContent = isNewcomer
+      ? `60-SEC STORY · ${chapter.step} / 05 · NO SPOILERS`
+      : `GUIDED TOUR · ${chapter.step} / 05`;
 
     const grid = createEl('div', 'telemetry-grid');
 
@@ -739,38 +1055,40 @@ export class EditorialHUD {
       createEl(
         'span',
         `telemetry-value ${this._getWorldToneClass(chapter.world)}`,
-        WORLDS[chapter.world]?.label || chapter.world || 'ALL WORLDS'
+        this._getWorldLabel(chapter.world, isNewcomer)
       )
     );
     grid.appendChild(worldCell);
 
+    const years = nc ? nc.years : chapter.years;
     const yearsCell = createEl('div');
     yearsCell.appendChild(createEl('span', 'telemetry-label', 'YEARS'));
     yearsCell.appendChild(
       createEl(
         'span',
         'telemetry-value',
-        Array.isArray(chapter.years) ? chapter.years.join(' · ') : '1971'
+        Array.isArray(years) ? years.join(' · ') : '1971'
       )
     );
     grid.appendChild(yearsCell);
 
-    if (chapter.timeline) {
+    const timelineLabel = nc ? nc.timeline : chapter.timeline;
+    if (timelineLabel) {
       const tlCell = createEl('div', 'telemetry-cell--full');
       tlCell.appendChild(createEl('span', 'telemetry-label', 'TIMELINE'));
-      tlCell.appendChild(createEl('span', 'telemetry-value', chapter.timeline));
+      tlCell.appendChild(createEl('span', 'telemetry-value', timelineLabel));
       grid.appendChild(tlCell);
     }
 
     this.drawerBody.appendChild(grid);
     this.drawerBody.appendChild(
-      createEl('h2', 'hud-drawer__title', chapter.title)
+      createEl('h2', 'hud-drawer__title', nc ? nc.title : chapter.title)
     );
     this.drawerBody.appendChild(
-      createEl('p', 'hud-drawer__subtitle', chapter.subtitle)
+      createEl('p', 'hud-drawer__subtitle', nc ? nc.subtitle : chapter.subtitle)
     );
     this.drawerBody.appendChild(
-      createEl('p', 'hud-drawer__summary', chapter.description)
+      createEl('p', 'hud-drawer__summary', nc ? nc.description : chapter.description)
     );
 
     if (Array.isArray(chapter.eventIds) && chapter.eventIds.length > 0) {
@@ -784,11 +1102,17 @@ export class EditorialHUD {
         const row = createEl('button', 'key-event-row is-interactive');
         row.type = 'button';
         const head = createEl('div', 'key-event-row__head');
-        head.appendChild(createEl('span', 'key-event-row__date', evt.date));
-        head.appendChild(this._createWorldBadge(evt.world));
-        head.appendChild(createEl('span', 'key-event-row__tl', evt.timeline));
+        head.appendChild(
+          createEl('span', 'key-event-row__date', isNewcomer ? evt.newcomerDate : evt.date)
+        );
+        head.appendChild(this._createWorldBadge(evt.world, isNewcomer));
+        head.appendChild(
+          createEl('span', 'key-event-row__tl', isNewcomer ? evt.newcomerTimeline : evt.timeline)
+        );
         row.appendChild(head);
-        row.appendChild(createEl('div', 'key-event-row__label', evt.title));
+        row.appendChild(
+          createEl('div', 'key-event-row__label', isNewcomer ? evt.newcomerTitle : evt.title)
+        );
         row.addEventListener('click', () => {
           this.store.selectNode(evt.nodeId);
         });
@@ -805,11 +1129,7 @@ export class EditorialHUD {
       for (const id of chapter.focusNodes) {
         const targetNode = NODE_MAP[id];
         if (!targetNode) continue;
-        const chip = createEl(
-          'button',
-          'featured-chip',
-          SHORT_CRUMB_LABELS[id] || targetNode.name
-        );
+        const chip = createEl('button', 'featured-chip', this._getNodeLabel(id, state));
         chip.type = 'button';
         chip.addEventListener('click', () => {
           this.store.selectNode(id);
@@ -820,38 +1140,70 @@ export class EditorialHUD {
     }
 
     if (chapter.primaryNodeId && NODE_MAP[chapter.primaryNodeId]) {
-      this.drawerBody.appendChild(
-        createEl('div', 'drawer-section-label', 'CAUSAL TRACE')
-      );
-      const pulseBtn = createEl(
-        'button',
-        'pulse-btn',
-        '[ TRACE PULSE → 1971 ]'
-      );
+      const pulseBtn = createEl('button', 'pulse-btn', '[ TRACE PULSE → 1971 ]');
       pulseBtn.type = 'button';
       pulseBtn.addEventListener('click', () => {
         this.store.emitPulse(chapter.primaryNodeId);
       });
       this.drawerBody.appendChild(pulseBtn);
     }
+
+    // Sticky Story Footer (mobile-first Next -> Next navigation + Chapter 5 collapse CTA)
+    this.drawerFooter.style.display = 'flex';
+    const idx = state.activeChapterIndex;
+    const isLast = idx >= CHAPTERS.length - 1;
+
+    const prevBtn = createEl('button', 'story-footer-btn is-prev', '← PREV');
+    prevBtn.type = 'button';
+    prevBtn.disabled = idx === 0;
+    prevBtn.addEventListener('click', () => {
+      if (idx > 0) this._activateChapter(idx - 1);
+    });
+    this.drawerFooter.appendChild(prevBtn);
+
+    if (isLast) {
+      const collapseLabel = isNewcomer
+        ? '✦ BREAK THE KNOT →'
+        : '✦ INTERVENE: 08.11.1971 →';
+      const breakBtn = createEl('button', 'story-footer-btn is-next is-intervene', collapseLabel);
+      breakBtn.type = 'button';
+      breakBtn.addEventListener('click', () => {
+        this.store.triggerIntervene();
+      });
+      this.drawerFooter.appendChild(breakBtn);
+    } else {
+      const nextChapter = CHAPTERS[idx + 1];
+      const nextBtn = createEl(
+        'button',
+        'story-footer-btn is-next',
+        nc && nc.ctaLabel ? nc.ctaLabel : `NEXT (${nextChapter.step}/05) →`
+      );
+      nextBtn.type = 'button';
+      nextBtn.addEventListener('click', () => {
+        this._activateChapter(idx + 1);
+      });
+      this.drawerFooter.appendChild(nextBtn);
+    }
   }
 
   /**
    * Renders minimal crisp floating node pins from CausalGraph.getProjectedLabels().
-   * Only shows pins for root, selected, hovered, chapter-highlighted, or collapsed-survivor nodes.
-   * @param {Array<{ id: string, name: string, subtitle?: string, world: string, x: number, y: number, visible: boolean, isSelected?: boolean, isHovered?: boolean, isHighlighted?: boolean, isSurvivor?: boolean, dissolves?: boolean }>} projectedLabels
+   * Respects Newcomer vs Lore naming so zero spoilers leak in Newcomer mode.
    */
   updateLabels(projectedLabels = []) {
     if (this.disposed) return;
 
-    const { dissolveState, selectedNodeId } = this.store.getState();
+    const state = this.store.getState();
+    const { dissolveState, selectedNodeId, experienceMode } = state;
     const isCollapsed = dissolveState === 'COLLAPSED';
+    const isNewcomer = experienceMode === 'NEWCOMER';
     const seen = new Set();
 
     for (const item of projectedLabels) {
       const isRoot = item.id === 'marek_sonja' || item.id === 'tannhaus';
       const shouldShow =
         item.visible &&
+        !state.introVisible &&
         (!isCollapsed || !item.dissolves) &&
         (isRoot ||
           item.isSelected ||
@@ -875,6 +1227,19 @@ export class EditorialHUD {
         this.labelRoot.appendChild(pin);
       }
 
+      const labelEl = pin.querySelector('.node-pin__label');
+      if (labelEl) {
+        const wanted = this._getNodeLabel(item.id, state);
+        if (labelEl.textContent !== wanted) {
+          labelEl.textContent = wanted;
+        }
+      }
+
+      const subEl = pin.querySelector('.node-pin__sub');
+      if (subEl && item.id === 'marek_sonja') {
+        subEl.textContent = isNewcomer ? 'ANCHOR' : 'ROOT';
+      }
+
       pin.style.display = 'inline-flex';
       pin.style.transform = `translate3d(${item.x.toFixed(1)}px, ${item.y.toFixed(1)}px, 0) translate(-50%, -100%)`;
 
@@ -884,12 +1249,9 @@ export class EditorialHUD {
       pin.classList.toggle('is-highlighted', Boolean(item.isHighlighted));
       pin.classList.toggle('is-survivor', Boolean(item.isSurvivor));
       pin.classList.toggle('is-root', isRoot);
-
-      // Subtle z-ordering so selected/hovered pins sit on top
       pin.style.zIndex = isSelected ? '15' : item.isHovered ? '14' : '11';
     }
 
-    // Hide any stale pins not present in this frame's array
     for (const [id, pin] of this.pinMap.entries()) {
       if (!seen.has(id)) {
         pin.style.display = 'none';
@@ -905,15 +1267,13 @@ export class EditorialHUD {
     const pill = createEl('span', 'node-pin__pill');
     pill.appendChild(createEl('span', 'node-pin__dot'));
     pill.appendChild(
-      createEl(
-        'span',
-        'node-pin__label',
-        SHORT_CRUMB_LABELS[item.id] || item.name
-      )
+      createEl('span', 'node-pin__label', this._getNodeLabel(item.id))
     );
 
     if (item.id === 'marek_sonja') {
-      pill.appendChild(createEl('span', 'node-pin__sub', 'ROOT'));
+      pill.appendChild(
+        createEl('span', 'node-pin__sub', this._isNewcomer() ? 'ANCHOR' : 'ROOT')
+      );
     } else if (item.id === 'claudia') {
       pill.appendChild(createEl('span', 'node-pin__sub', '2020'));
     }
@@ -941,12 +1301,12 @@ export class EditorialHUD {
     return pin;
   }
 
-  /**
-   * Unsubscribes store listeners and removes all HUD/label DOM elements.
-   */
   dispose() {
     if (this.disposed) return;
     this.disposed = true;
+    window.removeEventListener('keydown', this._onKeyDown);
+    this.drawer.removeEventListener('touchstart', this._onTouchStart);
+    this.drawer.removeEventListener('touchend', this._onTouchEnd);
     if (this._unsubscribe) {
       this._unsubscribe();
       this._unsubscribe = null;
